@@ -45,13 +45,14 @@ flask_thread = Thread(target=run_flask, daemon=True)
 flask_thread.start()
 
 # ------------------------------------------------------------------------------
-# Persistent State (Target Chat/Topic, Numbering, Published Lectures)
+# Persistent State (Target Chat/Topic, Numbering, Subject/Batch, Lectures)
 # ------------------------------------------------------------------------------
 STATE_FILE = "course_state.json"
 state_lock = asyncio.Lock()
 
 DEFAULT_STATE = {
-    "batch_name": "My Course Batch 2026",
+    "batch_name": "",
+    "subject_name": "",
     "target_chat_id": None,
     "target_topic_id": None,
     "current_number": 1,
@@ -79,16 +80,26 @@ def save_state(state: dict) -> None:
 
 state = load_state()
 
-# Per-user draft storage in memory: {user_id: {title, video, pdfs}}
+# Per-user draft & dynamic single-panel tracking
 drafts: dict[int, dict] = {}
+user_locks: dict[int, asyncio.Lock] = {}
+refresh_tasks: dict[int, asyncio.Task] = {}
+
+
+def get_user_lock(user_id: int) -> asyncio.Lock:
+    if user_id not in user_locks:
+        user_locks[user_id] = asyncio.Lock()
+    return user_locks[user_id]
 
 
 def get_draft(user_id: int) -> dict:
     if user_id not in drafts:
         drafts[user_id] = {
             "title": "",
-            "video": None,  # file_id
-            "pdfs": [],     # list of file_ids
+            "video": None,          # file_id
+            "pdfs": [],             # list of file_ids
+            "topics": [],           # optional expandable topics
+            "panel_msg_id": None,   # single live dynamic panel message ID in DM
         }
     return drafts[user_id]
 
@@ -99,33 +110,55 @@ def is_authorized(user_id: int | None) -> bool:
     return user_id == OWNER_ID
 
 
+def escape_html(text: str) -> str:
+    return (
+        text.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+
+
 def extract_clean_title(caption: str | None, file_name: str | None = None) -> str:
-    """Skip decorative border lines and extract a clean 1-line lecture title."""
+    """Extract a clean, readable title — skips decorative borders and unbalanced parens."""
+    raw_candidate = ""
+
     if caption:
         lines = [ln.strip() for ln in caption.splitlines() if ln.strip()]
         for ln in lines:
             m = re.search(r"(?i)(?:title|topic|class|lecture)\s*[:\-]\s*(.+)", ln)
             if m:
-                candidate = m.group(1).strip()
-                candidate = re.split(r"\|\||[╰╯╭╮═━─]{3,}", candidate)[0].strip()
-                candidate = candidate.strip("•|:-–—_★☆[]() ")
-                if re.search(r"[A-Za-z0-9\u0900-\u097F]", candidate):
-                    return candidate[:90]
+                raw_candidate = m.group(1).strip()
+                break
 
-        for ln in lines:
-            cleaned = re.sub(r"[╭╮╰╯─━│┃═╔╗╚╝╠╣╦╩╬▪▫•★☆➤►▶]+", " ", ln).strip()
-            cleaned = re.sub(r"\s+", " ", cleaned).strip(" |:-–—_")
-            if len(cleaned) >= 2 and re.search(r"[A-Za-z0-9\u0900-\u097F]", cleaned):
-                return cleaned[:90]
+        if not raw_candidate:
+            for ln in lines:
+                cleaned = re.sub(r"[╭╮╰╯─━│┃═╔╗╚╝╠╣╦╩╬▪▫•★☆➤►▶]+", " ", ln).strip()
+                if len(cleaned) >= 2 and re.search(r"[A-Za-z0-9\u0900-\u097F]", cleaned):
+                    raw_candidate = cleaned
+                    break
 
-    if file_name:
-        base = os.path.splitext(file_name)[0]
-        base = re.sub(r"[_\-]+", " ", base)
-        base = re.sub(r"\s+", " ", base).strip()
-        if base:
-            return base[:90]
+    if not raw_candidate and file_name:
+        raw_candidate = os.path.splitext(file_name)[0]
+        raw_candidate = re.sub(r"[_\-]+", " ", raw_candidate)
 
-    return ""
+    if not raw_candidate:
+        return ""
+
+    # Remove trailing watermarks after '||' or borders
+    raw_candidate = re.split(r"\|\||[╰╯╭╮═━─]{3,}", raw_candidate)[0].strip()
+
+    # Handle patterns like "Medieval Indian History) (6 Medieval History Imp Departments"
+    if ") (" in raw_candidate:
+        parts = [p.strip(" ()[]-–—") for p in raw_candidate.split(") (") if p.strip(" ()[]-–—")]
+        if len(parts) >= 2:
+            # Prefer the more specific lecture part, stripping leading number like "6 "
+            specific = re.sub(r"^\d+[\.\)\-\s]+", "", parts[-1]).strip()
+            raw_candidate = specific or parts[-1]
+
+    # Clean leading/trailing unmatched brackets, numbers, and whitespace
+    raw_candidate = raw_candidate.strip("•|:-–—_★☆[]() ")
+    raw_candidate = re.sub(r"\s+", " ", raw_candidate)
+    return raw_candidate[:95]
 
 
 def get_permanent_message_link(msg: Message, topic_id: int | None = None) -> str:
@@ -144,25 +177,113 @@ def get_permanent_message_link(msg: Message, topic_id: int | None = None) -> str
     return ""
 
 
-def build_draft_preview(draft: dict, lecture_num: int):
+def build_styled_video_caption(num_str: str, title: str, topics: list[str]) -> str:
+    """
+    Sleek, professional Telegram HTML caption (zero bot dependency):
+    - Blockquote with monospace lecture badge + clean title
+    - Optional compact subject/batch subtitle line if configured
+    - Optional collapsible topics list if /topics was provided
+    """
+    safe_title = escape_html(title)
+    lines = [f"<blockquote><b><code>{num_str}</code> ┃ {safe_title}</b></blockquote>"]
+
+    meta_parts = []
+    if state.get("subject_name"):
+        meta_parts.append(f"🏷 <b>{escape_html(state['subject_name'])}</b>")
+    if state.get("batch_name"):
+        meta_parts.append(f"<i>{escape_html(state['batch_name'])}</i>")
+    if meta_parts:
+        lines.append("  •  ".join(meta_parts))
+
+    if topics:
+        topic_lines = "\n".join(f"▸ {escape_html(t)}" for t in topics)
+        lines.append(f"<blockquote expandable><b>Topics Covered</b>\n{topic_lines}</blockquote>")
+
+    return "\n".join(lines)
+
+
+def build_draft_panel(draft: dict, lecture_num: int):
+    """Single dynamic Richpyro control panel for the admin DM."""
     num_str = str(lecture_num).zfill(3)
-    vid_status = "Added ✅" if draft["video"] else "Not added"
+    vid_status = "Ready ✅" if draft["video"] else "Waiting..."
     pdf_count = len(draft["pdfs"])
+    title_preview = draft["title"] or "(Send video or /title)"
+
     target = state["target_chat_id"]
     topic_id = state["target_topic_id"]
-    target_str = f"{target}" + (f" (Topic {topic_id})" if topic_id else "") if target else "Not set (/here in group/channel)"
+    target_str = f"{target}" + (f" (Topic {topic_id})" if topic_id else "") if target else "Not set (/here)"
 
-    return rp.message(
-        rp.heading(f"Draft — {num_str}", size=3),
-        rp.para("1-Line Text: ", rp.bold(f"{num_str} • {draft['title'] or '(Use /title)'}")),
-        rp.para("Video: ", rp.bold(vid_status), "  |  Direct PDFs: ", rp.bold(str(pdf_count))),
+    blocks = [
+        rp.heading(f"⚡ Live Draft — #{num_str}", size=3),
+        rp.para("Title: ", rp.bold(title_preview)),
+        rp.para("Video: ", rp.bold(vid_status), "   |   PDFs: ", rp.bold(str(pdf_count))),
+    ]
+    if state.get("subject_name") or state.get("batch_name"):
+        tag = " • ".join(x for x in [state.get("subject_name"), state.get("batch_name")] if x)
+        blocks.append(rp.para("Tag: ", rp.italic(tag)))
+    if draft["topics"]:
+        blocks.append(rp.para("Topics: ", rp.bold(str(len(draft["topics"]))), " added"))
+
+    blocks.extend([
         rp.divider(),
         rp.para("Target: ", rp.code(target_str)),
         rp.buttons(
-            rp.btn("🚀 Publish", "publish_draft", style=rp.Style.SUCCESS),
+            rp.btn("🚀 Publish Now", "publish_draft", style=rp.Style.SUCCESS),
             rp.btn("🗑️ Clear", "clear_draft", style=rp.Style.DANGER),
         ),
-    )
+        rp.footer("Send Video + PDFs (even together) — this single panel updates live."),
+    ])
+    return rp.message(*blocks)
+
+
+async def refresh_dynamic_panel(client: Client, user_id: int, move_to_bottom: bool = False):
+    """
+    Keep ONLY ONE live panel message in the user's DM.
+    - move_to_bottom=False: edits the existing panel in place (zero new messages).
+    - move_to_bottom=True: deletes the old panel and posts 1 fresh panel at the bottom
+      so the Publish button stays right below newly forwarded files.
+    """
+    lock = get_user_lock(user_id)
+    async with lock:
+        draft = get_draft(user_id)
+        panel_card = build_draft_panel(draft, state["current_number"])
+        old_id = draft.get("panel_msg_id")
+
+        if old_id and not move_to_bottom:
+            try:
+                await rp.edit(client, user_id, old_id, panel_card)
+                return
+            except Exception:
+                pass  # Message unchanged or deleted; fall through to recreate
+
+        if old_id and move_to_bottom:
+            try:
+                await client.delete_messages(user_id, old_id)
+            except Exception:
+                pass
+            draft["panel_msg_id"] = None
+
+        sent = await rp.send(client, user_id, panel_card)
+        draft["panel_msg_id"] = sent.id
+
+
+def schedule_panel_refresh(client: Client, user_id: int, delay: float = 0.65, move_to_bottom: bool = True):
+    """
+    Debounce rapid multi-file forwards (e.g., forwarding 1 video + 2 PDFs at once)
+    so the bot replies ONLY ONCE with a single updated dynamic panel.
+    """
+    existing = refresh_tasks.get(user_id)
+    if existing and not existing.done():
+        existing.cancel()
+
+    async def _delayed():
+        try:
+            await asyncio.sleep(delay)
+            await refresh_dynamic_panel(client, user_id, move_to_bottom=move_to_bottom)
+        except asyncio.CancelledError:
+            pass
+
+    refresh_tasks[user_id] = asyncio.create_task(_delayed())
 
 
 # ------------------------------------------------------------------------------
@@ -173,14 +294,15 @@ async def cmd_start(client: Client, message: Message):
     if not is_authorized(message.from_user.id if message.from_user else None):
         return
     card = rp.message(
-        rp.heading("Clean Course Publisher", size=3),
-        rp.para("Crisp 16:9 ", rp.bold("Video (1-Line Title)"), " + ", rp.bold("Direct PDFs (No Caption, No Buttons)"), "."),
+        rp.heading("Course Publisher Bot", size=3),
+        rp.para("Crisp 16:9 ", rp.bold("Video (Styled Blockquote Badge)"), " + ", rp.bold("Direct Captionless PDFs"), " — zero bot dependency for students."),
         rp.divider(),
-        rp.para("1. Channel ya Group Topic me ", rp.code("/here"), " bhejein (ya DM me ", rp.code("/settarget <chat_id> [topic_id]"), ")."),
-        rp.para("2. DM me ", rp.bold("Video"), " aur uske ", rp.bold("PDFs"), " bhejein."),
-        rp.para("3. Title edit karna ho to ", rp.code("/title <Name>"), " bhejein, phir ", rp.bold("🚀 Publish"), " dabayein (ya ", rp.code("/post"), ")."),
+        rp.para("1. Channel / Topic me ", rp.code("/here"), " bhejein (ya ", rp.code("/settarget <chat_id> [topic_id]"), ")."),
+        rp.para("2. DM me ", rp.bold("Video + PDFs"), " ek saath forward karein — sirf ", rp.bold("1 live panel"), " aayega."),
+        rp.para("3. Optional: ", rp.code("/title <Name>"), " • ", rp.code("/sub <Subject>"), " • ", rp.code("/setbatch <Batch>"), " • ", rp.code("/topics A | B")),
+        rp.para("4. ", rp.bold("🚀 Publish Now"), " dabayein (ya ", rp.code("/post"), ")."),
         rp.divider(),
-        rp.para("Commands: ", rp.code("/set <num>"), " • ", rp.code("/reset"), " • ", rp.code("/setbatch <Name>"), " • ", rp.code("/index")),
+        rp.para("Other: ", rp.code("/set <num>"), " • ", rp.code("/reset"), " • ", rp.code("/index"), " • ", rp.code("/clear")),
     )
     await rp.reply(message, card)
 
@@ -216,7 +338,7 @@ async def cmd_settarget(client: Client, message: Message):
         state["target_chat_id"] = chat_id
         state["target_topic_id"] = topic_id
         save_state(state)
-    await rp.reply(message, rp.text(f"✅ Target set: {chat_id}" + (f" (Topic {topic_id})" if topic_id else "")))
+    await refresh_dynamic_panel(client, message.from_user.id, move_to_bottom=False)
 
 
 @bot.on_message(filters.command("setbatch") & filters.private)
@@ -224,13 +346,22 @@ async def cmd_setbatch(client: Client, message: Message):
     if not is_authorized(message.from_user.id if message.from_user else None):
         return
     name = message.text.partition(" ")[2].strip()
-    if not name:
-        await rp.reply(message, rp.text("Usage: /setbatch GK Darshan Batch"))
-        return
     async with state_lock:
-        state["batch_name"] = name
+        state["batch_name"] = name  # Pass empty '/setbatch' to clear
         save_state(state)
-    await rp.reply(message, rp.text(f"✅ Batch name: {name}"))
+    await refresh_dynamic_panel(client, message.from_user.id, move_to_bottom=False)
+
+
+@bot.on_message(filters.command("sub") & filters.private)
+async def cmd_sub(client: Client, message: Message):
+    """Set or clear optional subject tag (e.g. /sub Medieval History)."""
+    if not is_authorized(message.from_user.id if message.from_user else None):
+        return
+    sub = message.text.partition(" ")[2].strip()
+    async with state_lock:
+        state["subject_name"] = sub
+        save_state(state)
+    await refresh_dynamic_panel(client, message.from_user.id, move_to_bottom=False)
 
 
 @bot.on_message(filters.command("title") & filters.private)
@@ -239,11 +370,21 @@ async def cmd_title(client: Client, message: Message):
         return
     title = message.text.partition(" ")[2].strip()
     if not title:
-        await rp.reply(message, rp.text("Usage: /title Delhi Sultanate: Important Departments"))
+        await rp.reply(message, rp.text("Usage: /title Delhi Sultanate — Imp Departments"))
         return
     draft = get_draft(message.from_user.id)
     draft["title"] = title
-    await rp.reply(message, build_draft_preview(draft, state["current_number"]))
+    await refresh_dynamic_panel(client, message.from_user.id, move_to_bottom=False)
+
+
+@bot.on_message(filters.command("topics") & filters.private)
+async def cmd_topics(client: Client, message: Message):
+    if not is_authorized(message.from_user.id if message.from_user else None):
+        return
+    raw = message.text.partition(" ")[2].strip()
+    draft = get_draft(message.from_user.id)
+    draft["topics"] = [t.strip() for t in raw.split("|") if t.strip()] if raw else []
+    await refresh_dynamic_panel(client, message.from_user.id, move_to_bottom=False)
 
 
 @bot.on_message(filters.command("set") & filters.private)
@@ -257,7 +398,7 @@ async def cmd_set_num(client: Client, message: Message):
     async with state_lock:
         state["current_number"] = int(parts[1])
         save_state(state)
-    await rp.reply(message, rp.text(f"✅ Next lecture number: {state['current_number']:03d}"))
+    await refresh_dynamic_panel(client, message.from_user.id, move_to_bottom=False)
 
 
 @bot.on_message(filters.command("reset") & filters.private)
@@ -267,27 +408,30 @@ async def cmd_reset(client: Client, message: Message):
     async with state_lock:
         state["current_number"] = 1
         save_state(state)
-    await rp.reply(message, rp.text("✅ Numbering reset to 001."))
+    await refresh_dynamic_panel(client, message.from_user.id, move_to_bottom=False)
 
 
 @bot.on_message(filters.command("clear") & filters.private)
 async def cmd_clear(client: Client, message: Message):
     if not is_authorized(message.from_user.id if message.from_user else None):
         return
-    drafts.pop(message.from_user.id, None)
-    await rp.reply(message, rp.text("🗑️ Draft cleared."))
+    draft = get_draft(message.from_user.id)
+    draft["title"] = ""
+    draft["video"] = None
+    draft["pdfs"] = []
+    draft["topics"] = []
+    await refresh_dynamic_panel(client, message.from_user.id, move_to_bottom=False)
 
 
 @bot.on_message(filters.command("post") & filters.private)
 async def cmd_post(client: Client, message: Message):
     if not is_authorized(message.from_user.id if message.from_user else None):
         return
-    await publish_user_draft(client, message.from_user.id, reply_to=message)
+    await publish_user_draft(client, message.from_user.id)
 
 
 @bot.on_message(filters.command("index") & filters.private)
 async def cmd_index(client: Client, message: Message):
-    """Publish a clean clickable Master Index card (zero bot dependency)."""
     if not is_authorized(message.from_user.id if message.from_user else None):
         return
     target_chat = state["target_chat_id"]
@@ -296,17 +440,18 @@ async def cmd_index(client: Client, message: Message):
         return
 
     lectures = state.get("lectures", [])
+    heading_title = state.get("batch_name") or "Course Master Index"
     blocks = [
-        rp.heading(f"📚 {state['batch_name']}", size=3),
+        rp.heading(f"📚 {heading_title}", size=3),
         rp.divider(),
     ]
     if lectures:
         for item in lectures[-40:]:
             num_str = str(item["num"]).zfill(3)
             if item.get("link"):
-                blocks.append(rp.para(f"{num_str}. ", rp.link(item["title"], item["link"])))
+                blocks.append(rp.para(rp.code(num_str), " ┃ ", rp.link(item["title"], item["link"])))
             else:
-                blocks.append(rp.para(f"{num_str}. {item['title']}"))
+                blocks.append(rp.para(rp.code(num_str), f" ┃ {item['title']}"))
     else:
         blocks.append(rp.para("Abhi koi lecture publish nahi hua hai."))
 
@@ -323,155 +468,165 @@ async def cmd_index(client: Client, message: Message):
 
 
 # ------------------------------------------------------------------------------
-# Media Intake (Video & PDFs sent to Bot DM)
+# Media Intake (Debounced Single Dynamic Panel — Zero Reply Spam!)
 # ------------------------------------------------------------------------------
 @bot.on_message(filters.private & (filters.video | filters.document))
 async def handle_private_media(client: Client, message: Message):
-    if not is_authorized(message.from_user.id if message.from_user else None):
+    user_id = message.from_user.id if message.from_user else None
+    if not is_authorized(user_id):
         return
-    draft = get_draft(message.from_user.id)
 
-    if message.video:
-        draft["video"] = message.video.file_id
-        if not draft["title"]:
-            draft["title"] = extract_clean_title(message.caption, message.video.file_name)
-        await rp.reply(message, build_draft_preview(draft, state["current_number"]))
+    lock = get_user_lock(user_id)
+    async with lock:
+        draft = get_draft(user_id)
 
-    elif message.document:
-        is_pdf = (
-            message.document.mime_type == "application/pdf"
-            or (message.document.file_name or "").lower().endswith(".pdf")
-        )
-        if not is_pdf:
-            await rp.reply(message, rp.text("ℹ️ Sirf Video aur PDF files support hain."))
+        if message.video:
+            draft["video"] = message.video.file_id
+            if not draft["title"]:
+                draft["title"] = extract_clean_title(message.caption, message.video.file_name)
+        elif message.document:
+            is_pdf = (
+                message.document.mime_type == "application/pdf"
+                or (message.document.file_name or "").lower().endswith(".pdf")
+            )
+            if not is_pdf:
+                return
+            draft["pdfs"].append(message.document.file_id)
+            if not draft["title"]:
+                draft["title"] = extract_clean_title(message.caption, message.document.file_name)
+
+    # Debounced refresh: forwarding Video + 2 PDFs together produces ONLY 1 panel reply!
+    schedule_panel_refresh(client, user_id, delay=0.65, move_to_bottom=True)
+
+
+# ------------------------------------------------------------------------------
+# Publish: Styled Blockquote Video + Direct Captionless Grouped PDFs
+# ------------------------------------------------------------------------------
+async def publish_user_draft(client: Client, user_id: int, callback: CallbackQuery | None = None):
+    lock = get_user_lock(user_id)
+    async with lock:
+        draft = get_draft(user_id)
+        if not draft["video"] and not draft["pdfs"]:
+            if callback:
+                await callback.answer("❌ Draft khali hai! Pehle Video ya PDF bhejein.", show_alert=True)
             return
-        draft["pdfs"].append(message.document.file_id)
-        if not draft["title"]:
-            draft["title"] = extract_clean_title(message.caption, message.document.file_name)
-        await rp.reply(message, build_draft_preview(draft, state["current_number"]))
 
+        target_chat = state["target_chat_id"]
+        if not target_chat:
+            if callback:
+                await callback.answer("❌ Target set nahi hai! Channel/Topic me /here bhejein.", show_alert=True)
+            return
 
-# ------------------------------------------------------------------------------
-# Publish: Crisp 16:9 Video (1-Line Caption) + Direct PDFs (No Caption, No Buttons)
-# ------------------------------------------------------------------------------
-async def publish_user_draft(client: Client, user_id: int, reply_to: Message | None = None, callback: CallbackQuery | None = None):
-    draft = get_draft(user_id)
-    if not draft["video"] and not draft["pdfs"]:
-        err = "❌ Draft khali hai! Pehle Video ya PDF bhejein."
-        if callback:
-            await callback.answer(err, show_alert=True)
-        elif reply_to:
-            await rp.reply(reply_to, rp.text(err))
-        return
+        async with state_lock:
+            num = state["current_number"]
+            num_str = str(num).zfill(3)
+            title = draft["title"] or f"Lecture {num_str}"
+            topic_id = state["target_topic_id"]
+            styled_caption = build_styled_video_caption(num_str, title, draft["topics"])
 
-    target_chat = state["target_chat_id"]
-    if not target_chat:
-        err = "❌ Target set nahi hai! Channel/Topic me /here bhejein."
-        if callback:
-            await callback.answer(err, show_alert=True)
-        elif reply_to:
-            await rp.reply(reply_to, rp.text(err))
-        return
-
-    async with state_lock:
-        num = state["current_number"]
-        num_str = str(num).zfill(3)
-        title = draft["title"] or f"Lecture {num_str}"
-        topic_id = state["target_topic_id"]
-        one_line_caption = f"<b>{num_str} • {title}</b>"
-
-        sent_main = None
-        try:
-            # 1. Crisp 16:9 Video with ONLY 1-line caption (no buttons)
-            if draft["video"]:
-                vid_kwargs = {
-                    "chat_id": int(target_chat),
-                    "video": draft["video"],
-                    "caption": one_line_caption,
-                    "parse_mode": enums.ParseMode.HTML,
-                }
-                if topic_id:
-                    vid_kwargs["message_thread_id"] = int(topic_id)
-                sent_main = await client.send_video(**vid_kwargs)
-
-            # 2. Direct PDFs WITHOUT caption (grouped into 1 clean bubble if 2+ PDFs)
-            if draft["pdfs"]:
-                if len(draft["pdfs"]) == 1:
-                    doc_kwargs = {
+            sent_main = None
+            try:
+                # 1. Crisp 16:9 Video with sleek Blockquote Badge caption (no buttons)
+                if draft["video"]:
+                    vid_kwargs = {
                         "chat_id": int(target_chat),
-                        "document": draft["pdfs"][0],
-                        "caption": "" if draft["video"] else one_line_caption,
+                        "video": draft["video"],
+                        "caption": styled_caption,
                         "parse_mode": enums.ParseMode.HTML,
                     }
                     if topic_id:
-                        doc_kwargs["message_thread_id"] = int(topic_id)
-                    sent_pdf = await client.send_document(**doc_kwargs)
-                    if not sent_main:
-                        sent_main = sent_pdf
-                else:
-                    # Group multiple PDFs in one clean message bubble, zero captions
-                    media_group = []
-                    for i, fid in enumerate(draft["pdfs"][:10]):
-                        cap = one_line_caption if (not draft["video"] and i == len(draft["pdfs"]) - 1) else ""
-                        media_group.append(
-                            InputMediaDocument(media=fid, caption=cap, parse_mode=enums.ParseMode.HTML)
-                        )
-                    mg_kwargs = {
-                        "chat_id": int(target_chat),
-                        "media": media_group,
-                    }
-                    if topic_id:
-                        mg_kwargs["message_thread_id"] = int(topic_id)
-                    sent_list = await client.send_media_group(**mg_kwargs)
-                    if not sent_main and sent_list:
-                        sent_main = sent_list[0]
-        except Exception as e:
-            err = f"❌ Publish failed: {e}"
-            if callback:
-                await callback.answer("Publish failed!", show_alert=True)
-                await rp.send(client, user_id, rp.text(err))
-            elif reply_to:
-                await rp.reply(reply_to, rp.text(err))
-            return
+                        vid_kwargs["message_thread_id"] = int(topic_id)
+                    sent_main = await client.send_video(**vid_kwargs)
 
-        link = get_permanent_message_link(sent_main, topic_id) if sent_main else ""
-        state["lectures"].append({"num": num, "title": title, "link": link})
-        state["current_number"] = num + 1
-        save_state(state)
+                # 2. Direct PDFs WITHOUT caption (tightly grouped in 1 bubble if 2+)
+                if draft["pdfs"]:
+                    if len(draft["pdfs"]) == 1:
+                        doc_kwargs = {
+                            "chat_id": int(target_chat),
+                            "document": draft["pdfs"][0],
+                            "caption": "" if draft["video"] else styled_caption,
+                            "parse_mode": enums.ParseMode.HTML,
+                        }
+                        if topic_id:
+                            doc_kwargs["message_thread_id"] = int(topic_id)
+                        sent_pdf = await client.send_document(**doc_kwargs)
+                        if not sent_main:
+                            sent_main = sent_pdf
+                    else:
+                        media_group = []
+                        for i, fid in enumerate(draft["pdfs"][:10]):
+                            cap = styled_caption if (not draft["video"] and i == len(draft["pdfs"]) - 1) else ""
+                            media_group.append(
+                                InputMediaDocument(media=fid, caption=cap, parse_mode=enums.ParseMode.HTML)
+                            )
+                        mg_kwargs = {
+                            "chat_id": int(target_chat),
+                            "media": media_group,
+                        }
+                        if topic_id:
+                            mg_kwargs["message_thread_id"] = int(topic_id)
+                        sent_list = await client.send_media_group(**mg_kwargs)
+                        if not sent_main and sent_list:
+                            sent_main = sent_list[0]
+            except Exception as e:
+                if callback:
+                    await callback.answer("Publish failed!", show_alert=True)
+                await rp.send(client, user_id, rp.text(f"❌ Publish failed: {e}"))
+                return
 
-    drafts.pop(user_id, None)
-    done_msg = rp.message(
-        rp.para("✅ ", rp.bold(f"{num_str} • {title}"), " publish ho gaya!"),
-        rp.buttons(
-            *(
-                [rp.url_btn("🔗 View Post", link, style=rp.Style.PRIMARY)]
-                if link
-                else [rp.disabled_btn("Published ✅", style=rp.Style.SUCCESS)]
-            )
-        ),
-    )
-    if callback:
-        await callback.answer("Published!", show_alert=False)
-        await rp.edit(client, callback.message.chat.id, callback.message.id, done_msg)
-    elif reply_to:
-        await rp.reply(reply_to, done_msg)
+            link = get_permanent_message_link(sent_main, topic_id) if sent_main else ""
+            state["lectures"].append({"num": num, "title": title, "link": link})
+            state["current_number"] = num + 1
+            save_state(state)
+
+        panel_id = draft.get("panel_msg_id")
+        # Reset draft fields for the next class
+        draft["title"] = ""
+        draft["video"] = None
+        draft["pdfs"] = []
+        draft["topics"] = []
+        draft["panel_msg_id"] = None
+
+        done_msg = rp.message(
+            rp.para("✅ ", rp.bold(f"{num_str} ┃ {title}"), " publish ho gaya!"),
+            rp.para("Next lecture: ", rp.code(f"{state['current_number']:03d}")),
+            rp.buttons(
+                *(
+                    [rp.url_btn("🔗 View Post", link, style=rp.Style.PRIMARY)]
+                    if link
+                    else [rp.disabled_btn("Published ✅", style=rp.Style.SUCCESS)]
+                )
+            ),
+        )
+        if callback:
+            await callback.answer("Published!", show_alert=False)
+        if panel_id:
+            try:
+                await rp.edit(client, user_id, panel_id, done_msg)
+                return
+            except Exception:
+                pass
+        await rp.send(client, user_id, done_msg)
 
 
 @bot.on_callback_query()
 async def handle_callbacks(client: Client, query: CallbackQuery):
     data = query.data or ""
+    user_id = query.from_user.id
+    if not is_authorized(user_id):
+        await query.answer("Not authorized.", show_alert=True)
+        return
+
     if data == "publish_draft":
-        if not is_authorized(query.from_user.id):
-            await query.answer("Not authorized.", show_alert=True)
-            return
-        await publish_user_draft(client, query.from_user.id, callback=query)
+        await publish_user_draft(client, user_id, callback=query)
     elif data == "clear_draft":
-        if not is_authorized(query.from_user.id):
-            await query.answer("Not authorized.", show_alert=True)
-            return
-        drafts.pop(query.from_user.id, None)
+        draft = get_draft(user_id)
+        draft["title"] = ""
+        draft["video"] = None
+        draft["pdfs"] = []
+        draft["topics"] = []
         await query.answer("Draft cleared!", show_alert=False)
-        await rp.edit(client, query.message.chat.id, query.message.id, rp.text("🗑️ Draft cleared."))
+        await refresh_dynamic_panel(client, user_id, move_to_bottom=False)
 
 
 # ------------------------------------------------------------------------------
