@@ -1,5 +1,4 @@
-pyrofork
+kurigram>=2.2.26
+richpyro
 tgcrypto
 flask
-beautifulsoup4
-aiohttp
